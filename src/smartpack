@@ -1,0 +1,462 @@
+#!/usr/bin/env python3
+"""smartpack: archive files and folders into .smpk, choosing a compressor per file.
+
+  smartpack c ARCHIVE.smpk PATH...    compress files and/or folders
+  smartpack a ARCHIVE.smpk PATH...    add files and/or folders to an existing archive
+  smartpack x ARCHIVE.smpk [DEST]     extract into DEST (default: here) and verify
+  smartpack t ARCHIVE.smpk            full test: extract to a temporary folder, verify, delete
+  smartpack l ARCHIVE.smpk            list contents
+  smartpack protect ARCHIVE.smpk      make (or remake) PAR2 recovery files for an archive
+  smartpack repair ARCHIVE.smpk       repair a damaged archive from its recovery files
+  smartpack plan PATH...              which models are related, and the best base to start with
+  smartpack identify PATH...          report each file's format and tensor types
+
+--recovery N with c, a or protect makes N% recovery data (protect: 5 if not given). Once an
+archive has it, a renews it and t checks it. It needs the par2 program.
+
+Add --json to c, a, x, t, l, protect, repair or plan for one JSON object on standard output (progress and
+messages stay on standard error). The exit status tells the outcome:
+  0 done    1 other error    2 done, with warnings    3 not a usable archive
+  4 data damaged (checksum)  5 conflict at the destination  6 name not in the archive
+  7 interrupted    64 wrong command line
+
+The archive logic is in smpk.py, next to this file; adding is here, and moves there when
+the window gets it.
+"""
+import argparse, hashlib, json, lzma, os, signal, subprocess, sys, tarfile, tempfile, traceback
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import recovery, smpk
+from smpk import Error, Reporter, compress, describe, extract, identify, listing, show
+
+
+def stopped(number, frame):
+    raise KeyboardInterrupt(f"signal {signal.Signals(number).name}")
+
+
+# ------------------------------------------------------------------ adding to an archive
+def lock(f):
+    """Keep a second `smartpack a` off the same archive. The system drops it if we die."""
+    try:
+        if os.name == "nt":
+            import msvcrt
+            f.seek(1 << 62)                         # far past the data: Windows locks stop reads too
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        raise Error("something else is adding to this archive", 5)
+
+
+def tar_header(name, size):
+    """Always one 512-byte block, also for sizes past 8 GB."""
+    info = tarfile.TarInfo(name)
+    info.size, info.mode = size, 0o644
+    return info.tobuf(tarfile.GNU_FORMAT)
+
+
+def padding(size):
+    return b"\0" * (-size % 512)
+
+
+def add(archive, inputs, progress=None):
+    """Add files to an archive. Returns the names added.
+
+    New members and a newer manifest go after the last member; readers take the last member
+    of a name. The first new header is written at the very end: until then a tar reader stops
+    at the zeros in its place and sees the old archive, whole. What an interrupted run leaves
+    behind those zeros is written over by the next one."""
+    archive = os.path.abspath(archive)
+    real = os.path.normcase(os.path.realpath(archive))
+    for p in inputs:
+        if os.path.normcase(os.path.realpath(p)) == real or (os.path.isdir(p) and real.startswith(os.path.normcase(os.path.join(os.path.realpath(p), "")))):
+            raise Error("an archive cannot be added to itself")
+    with open(archive, "r+b") as f:
+        lock(f)
+        with tarfile.open(archive, "r:") as tar:
+            entries = smpk.read_manifest(tar)
+            members = tar.getmembers()
+        last = members[-1]
+        end = last.offset_data + last.size + len(padding(last.size))
+        parts = [m for m in members if m.name == "models.tpak"]
+        fresh, repeated = [], 0
+        known = {e["name"]: e for e in entries}
+        content = {(e["size"], e["sha256"]): e for e in entries if e["type"] == "file" and "same_as" not in e}
+        found = smpk.scan(inputs, progress)
+        total, done = 2 * sum(e.get("size", 0) for e in found), 0
+
+        def tick(n, what="reading files"):
+            nonlocal done
+            done = min(done + n, total)
+            if progress:
+                progress(done, total, what)
+
+        for e in found:
+            if e["type"] == "file":
+                e["sha256"] = smpk.sha256(e["path"], tick)
+                e["size"] = os.path.getsize(e["path"])
+            there = known.get(e["name"])
+            if there:
+                if there["type"] == e["type"] and all(there.get(k) == e.get(k) for k in ("size", "sha256", "target")):
+                    repeated += e["type"] == "file"
+                    continue                        # the same folder, or a file that is already in
+                raise Error(f"the archive already has a different {show(e['name'])}; nothing was added", 5)
+            known[e["name"]] = e
+            fresh.append(e)
+            if e["type"] == "file":
+                first = content.setdefault((e["size"], e["sha256"]), e)
+                if first is not e:
+                    e["same_as"] = first["name"]
+        if repeated:
+            smpk.say(progress, f"{repeated} file(s) are already in the archive")
+        if not fresh:
+            return []
+        unique = [e for e in fresh if e["type"] == "file" and "same_as" not in e]
+        models = smpk.model_files([e["path"] for e in unique])
+        numbers = [int(m.name[5:-7]) for m in members if m.name.startswith("more-") and m.name[5:-7].isdigit()]
+        more = f"more-{max(numbers, default=0) + 1}"
+        for e in unique:
+            e["group"] = "models" if e["path"] in models else more
+        model_list = [e for e in unique if e["group"] == "models"]
+        others = [e for e in unique if e["group"] == more]
+
+        old_size = f.seek(0, os.SEEK_END)
+        f.seek(end)
+        tail = f.read(tarfile.RECORDSIZE)           # zeros end a tar; a dead run's data may follow them
+        zeros = len(tail) if not tail.strip(b"\0") else 0
+        try:
+            f.seek(end)
+            f.truncate()
+            f.write(b"\0" * 512)                    # where the first new header will go
+            f.flush()
+            first_header, at = None, end            # at: where the next header goes
+
+            def finish_member(name, size):
+                """The member whose data was just written after `at`."""
+                nonlocal first_header, at
+                header = tar_header(name, size)
+                f.seek(at + 512 + size)
+                f.write(padding(size))
+                if first_header is None:
+                    first_header = header
+                else:
+                    f.seek(at)
+                    f.write(header)
+                at += 512 + size + len(padding(size))
+
+            if model_list:
+                size = sum(e["size"] for e in model_list)
+                start = done
+                smpk.say(progress, f"adding {len(model_list)} model(s), {size / 1e6:.1f} MB")
+
+                def report(part, index, _):
+                    if progress:
+                        progress(start + int(part * size), total, "packing models")
+
+                cut = ["-s", str(parts[-1].offset_data), str(parts[-1].size)] if parts else ["-s", "0", "0"]
+                names = b"".join(os.fsencode(e["path"]) + b"\0" + os.fsencode(e["name"]) + b"\0" for e in model_list)
+                smpk.run_packer([*cut, "-I", "a", archive, str(at + 512)], input=names, report=report)
+                tick(size, "packing models")
+                part_at, part_size = at + 512, f.seek(0, os.SEEK_END) - at - 512
+                finish_member("models.tpak", part_size)
+                f.flush()
+                # a reader would decode the new models from what is on disk now; so do we
+                smpk.say(progress, "checking the new models...")
+                with tempfile.TemporaryDirectory(prefix=".smpk-check-", dir=os.path.dirname(archive)) as check:
+                    wanted = [e["name"] for e in model_list]
+                    if sum(len(n) + 3 for n in wanted) > 30000:     # Windows limits a command line
+                        wanted = []
+                    smpk.run_packer(["-s", str(part_at), str(part_size), "x", archive, smpk.long_path(check, force=True), *wanted],
+                                    report=lambda *_: tick(0, "checking the new models"))
+                    for e in model_list:
+                        if smpk.sha256(smpk.long_path(os.path.join(check, e["name"]))) != e["sha256"]:
+                            raise Error(f"did not come back identical: {show(e['name'])}; nothing was added", 4)
+            if others:
+                smpk.say(progress, f"adding {len(others)} other file(s)")
+                f.seek(at + 512)
+                with lzma.LZMAFile(f, "w", preset=9) as z:
+                    smpk.write_tar(z, others, lambda n: tick(n, "packing other files"))
+                size = f.tell() - at - 512
+                f.seek(at + 512)
+                with lzma.LZMAFile(f) as z, tarfile.open(fileobj=z, mode="r|") as inner:
+                    back = {i.name: hashlib.sha256(inner.extractfile(i).read()).hexdigest() for i in inner}
+                if back != {e["name"]: e["sha256"] for e in others}:
+                    raise Error("the new files did not come back identical; nothing was added", 4)
+                f.truncate(at + 512 + size)
+                finish_member(f"{more}.tar.xz", size)
+            entries += [{k: v for k, v in e.items() if k != "path"} for e in fresh]
+            manifest = lzma.compress(json.dumps({"format": "smpk", "version": 3, "entries": entries}).encode())
+            f.seek(at + 512)
+            f.write(manifest)
+            finish_member("manifest.json.xz", len(manifest))
+            f.seek(at)
+            f.write(b"\0" * 1024)
+            f.flush()
+            os.fsync(f.fileno())
+        except BaseException:
+            f.seek(end)
+            f.truncate()
+            f.write(b"\0" * max(1024, zeros))       # as it was
+            f.flush()
+            raise
+        f.seek(end)
+        f.write(first_header)                       # from here on the archive has the new files
+        f.flush()
+        os.fsync(f.fileno())
+    grown = os.path.getsize(archive) - old_size
+    smpk.say(progress, f"{len(fresh)} entries added, {sum(e.get('size', 0) for e in fresh)} -> {grown} bytes")
+    return [e["name"] for e in fresh]
+
+
+# ------------------------------------------------------------------ looking before packing
+def plan(inputs):
+    """Compare models by samples. Returns {"families": [...], "loners": [...], "skipped": n}."""
+    files, seen, skipped = [], set(), 0
+    for p in inputs:
+        if not os.path.exists(p):
+            raise Error(f"not found: {show(p)}")
+        names = [p] if os.path.isfile(p) else sorted(os.path.join(d, n) for d, _, ns in os.walk(p) for n in ns)
+        for q in names:
+            if os.path.islink(q) or not os.path.isfile(q):
+                continue
+            here = smpk.file_id(q) or os.path.realpath(q)
+            if here not in seen:                        # one file under two names (a hard link) counts once
+                seen.add(here)
+                files.append(q)
+    models = smpk.model_files(files)
+    skipped = len(files) - len(models)
+    files = [f for f in files if f in models]
+    if not files:
+        return {"families": [], "loners": [], "skipped": skipped}
+    r = subprocess.run([smpk.packer(), "plan"], input=b"".join(os.fsencode(f) + b"\0" for f in files), stdout=subprocess.PIPE, **smpk.NO_WINDOW)
+    if r.returncode:
+        raise Error("tensorpack could not compare the files")
+    info, saved, same = [], {}, set()
+    for line in r.stdout.decode().splitlines():
+        kind, *v = line.split("\t")
+        v = [int(x) for x in v]
+        if kind == "file":
+            info.append({"path": os.path.abspath(files[v[0]]), "bytes": v[1], "alone": v[2], "hints": bool(v[3])})
+        else:
+            saved[v[0], v[1]] = v[2]
+            if v[3]:
+                same.add((v[0], v[1]))
+    # a family: everything linked by a saving, directly or through others
+    group = list(range(len(info)))
+    for a, b in saved:
+        old, new = group[b], group[a]
+        group = [new if g == old else g for g in group]
+    families, loners = [], []
+    for g in sorted(set(group)):
+        inside = [i for i in range(len(info)) if group[i] == g]
+        if len(inside) == 1:
+            loners.append(info[inside[0]])
+            continue
+        gain = lambda base, i: saved.get((base, i), 0)
+        total = lambda base: sum(info[i]["alone"] - (0 if i == base else min(gain(base, i), info[i]["alone"])) for i in inside)
+        order = sorted(inside, key=total)
+        base = order[0]
+        members = [{**info[i], "with_base": info[i]["alone"] - min(gain(base, i), info[i]["alone"]), "same_as_base": (base, i) in same}
+                   for i in sorted(inside, key=lambda i: -gain(base, i)) if i != base]
+        families.append({"base": info[base], "members": members, "bytes": sum(info[i]["bytes"] for i in inside),
+                         "alone": sum(info[i]["alone"] for i in inside), "packed": total(base),
+                         "worst_base": {"path": info[order[-1]]["path"], "packed": total(order[-1])}})
+    families.sort(key=lambda f: f["packed"] - f["bytes"])
+    return {"families": families, "loners": loners, "skipped": skipped}
+
+
+def print_plan(p):
+    size, name = smpk.size_text, lambda path: show(os.path.basename(path))
+    for n, f in enumerate(p["families"], 1):
+        print(f"Family {n}: {len(f['members']) + 1} models, {size(f['bytes'])}; about {size(f['packed'])} packed together, {size(f['alone'])} apart")
+        print(f"  best base   {name(f['base']['path'])}")
+        for m in f["members"]:
+            print(f"  {'identical?' if m['same_as_base'] else 'then':10}  {name(m['path'])}   {size(m['bytes'])} to about {size(m['with_base'])}")
+        if f["worst_base"]["packed"] > 1.05 * f["packed"]:
+            print(f"  worst base  {name(f['worst_base']['path'])}: about {size(f['worst_base']['packed'])}")
+    if p["loners"]:
+        print(f"No relatives here: {len(p['loners'])}")
+        for m in p["loners"]:
+            print(f"  {name(m['path'])}   {size(m['bytes'])} to about {size(m['alone'])}")
+    if not p["families"] and not p["loners"]:
+        print("No model files found.")
+    if p["skipped"]:
+        print(f"({p['skipped']} other file(s) skipped)")
+    print("Sizes are estimates from samples. Nothing was written.")
+
+
+def main():
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(errors="replace")       # a file name the console cannot show must not stop the program
+    ap = argparse.ArgumentParser(prog="smartpack", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("command", choices=["c", "a", "add", "x", "t", "l", "protect", "repair", "plan", "identify"])
+    ap.add_argument("archive", help="the .smpk file; for plan and identify, the first file or folder")
+    ap.add_argument("paths", nargs="*")
+    ap.add_argument("--json", action="store_true", help="print the result as one JSON object")
+
+    ap.add_argument("--recovery", type=int, metavar="N", help="percent of recovery data to make (c, a, protect)")
+
+    def usage(message):                             # argparse would exit 2, which means "done, with warnings"
+        ap.print_usage(sys.stderr)
+        print(f"smartpack: error: {message}", file=sys.stderr)
+        sys.exit(64)
+
+    ap.error = usage
+    ap.add_argument("--only", action="append", metavar="NAME",
+                    help="x: extract just this entry, named as l shows it; may be repeated")
+    a = ap.parse_args()
+    if a.command == "add":
+        a.command = "a"
+    if a.recovery is not None and (a.command not in ("c", "a", "protect") or not 1 <= a.recovery <= 100):
+        ap.error("--recovery takes 1 to 100, with c, a or protect")
+    base, select = "", None
+    if a.only:
+        if a.command != "x":
+            ap.error("--only goes with x")
+        given = [n.replace(os.sep, "/").rstrip("/").rpartition("/") for n in a.only]
+        if len({folder for folder, _, _ in given}) > 1:
+            ap.error("the --only names must be in the same folder of the archive; extract each folder separately")
+        base, select = given[0][0], [name for _, _, name in given]
+    # a closed terminal or a kill should clean up and be logged, like Ctrl+C
+    for name in ("SIGTERM", "SIGHUP"):
+        number = getattr(signal, name, None)
+        if number is not None and signal.getsignal(number) == signal.SIG_DFL:     # nohup ignores SIGHUP; keep that
+            signal.signal(number, stopped)
+    report = None
+
+    out = sys.stdout
+    if a.json and a.command in ("c", "a", "x", "t", "protect", "repair"):
+        sys.stdout = sys.stderr                     # progress and messages must not mix with the JSON result
+
+    def finish(code, **result):
+        if a.json and (a.command != "l" or code):
+            print(json.dumps({"ok": code in (0, 2), "exit": code, "command": a.command,
+                              "archive": os.path.abspath(a.archive), **result}, ensure_ascii=False), file=out)
+        sys.exit(code)
+
+    def fail(why, log_text=None, code=1):
+        where = ""
+        if report:
+            report.failed(log_text or why)
+            report.close()
+            where = f"\nlog: {show(report.path)}" if report.path else ""
+        print(why + where, file=sys.stderr)
+        finish(code, error=why, log=report.path if report and report.path else None)
+
+    def protect(percent):
+        """After c or a. The archive is already written, so a failure here is only a warning."""
+        try:
+            return {"recovery_percent": percent, "recovery_bytes": recovery.create(a.archive, percent, report)}, 0
+        except (Error, OSError) as x:
+            why = f"the archive is written, but its recovery data was not made: {show(str(x))}"
+            smpk.say(report, "warning: " + why)
+            return {"recovery_error": why}, 2
+
+    try:
+        if a.command in ("c", "a", "t", "x", "protect", "repair") and (a.command not in ("c", "a") or a.paths):
+            report = Reporter(a.archive + ".log", screen=sys.stderr)
+            report.note(f"---- smartpack {a.command} " + show(" ".join([a.archive, *a.paths])))
+        if a.command == "identify":
+            identify([a.archive, *a.paths])
+        elif a.command == "plan":
+            found = plan([a.archive, *a.paths])
+            if a.json:
+                print(json.dumps({"ok": True, "exit": 0, "command": "plan", **found}, ensure_ascii=False))
+                sys.exit(0)
+            print_plan(found)
+        elif a.command == "c":
+            if not a.paths:
+                ap.error("c needs at least one file or folder")
+            if a.recovery:
+                recovery.need()                             # say so before hours of packing, not after
+            compress(a.archive, a.paths, progress=report)
+            made, code = protect(a.recovery) if a.recovery else ({}, 0)
+            if not a.recovery and recovery.files(a.archive):
+                smpk.say(report, "warning: recovery files of an earlier archive of this name are still beside it")
+                code = 2
+            if a.json:
+                d = describe(a.archive)
+                finish(code, entries=len(d["entries"]), files=d["files"], bytes=d["bytes"], archive_bytes=d["archive_bytes"], **made)
+            finish(code)
+        elif a.command == "a":
+            if not a.paths:
+                ap.error("a needs at least one file or folder")
+            had = os.path.exists(a.archive) and bool(recovery.files(a.archive))
+            percent = a.recovery
+            if had:
+                smpk.say(report, "checking the archive against its recovery data...")
+                recovery.refuse_damaged(a.archive)
+                percent = percent or recovery.describe(a.archive)[1]
+            elif percent:
+                recovery.need()
+            added = add(a.archive, a.paths, progress=report)
+            renew = percent and (added or not had or a.recovery)
+            made, code = protect(percent) if renew else ({}, 0)
+            finish(code, added=added, archive_bytes=os.path.getsize(a.archive), **made)
+        elif a.command == "x":
+            if len(a.paths) > 1:
+                ap.error("x takes one destination")
+            warnings = extract(a.archive, a.paths[0] if a.paths else ".", select=select, base=base, progress=report)
+            finish(2 if warnings else 0, warnings=warnings, destination=os.path.abspath(a.paths[0] if a.paths else "."))
+        elif a.paths:
+            ap.error(f"{a.command} takes only the archive")
+        elif a.command == "protect":
+            percent = a.recovery
+            if not os.path.isfile(a.archive):
+                raise Error(f"not found: {show(a.archive)}", 3)
+            describe(a.archive)                             # refuses what is not an archive
+            if recovery.files(a.archive) and not recovery.stale(a.archive):
+                recovery.refuse_damaged(a.archive)
+                percent = percent or recovery.describe(a.archive)[1]
+            percent = percent or 5
+            size = recovery.create(a.archive, percent, report)
+            finish(0, recovery_percent=percent, recovery_bytes=size)
+        elif a.command == "repair":
+            kept = recovery.repair(a.archive, report)
+            finish(0, repaired=kept is not None, damaged_copy=kept)
+        elif a.command == "t":
+            unchecked = None
+            if os.path.exists(a.archive) and recovery.files(a.archive):
+                if not recovery.program():
+                    unchecked = "the recovery data was not checked: " + recovery.HOW_TO_GET
+                elif recovery.stale(a.archive):
+                    unchecked = "the recovery data is older than the archive: run `smartpack protect` if this test passes"
+                else:
+                    smpk.say(report, "checking the archive against its recovery data...")
+                    state = recovery.check(a.archive)
+                    if state != "intact":
+                        raise Error("the archive is damaged" + (": `smartpack repair` can repair it" if state == "repairable"
+                                    else ", beyond what its recovery data can repair"), 4)
+            warnings = extract(a.archive, os.path.dirname(os.path.abspath(a.archive)), test=True, progress=report)
+            if unchecked:
+                smpk.say(report, "warning: " + unchecked)
+            finish(2 if warnings or unchecked else 0, warnings=warnings)
+        else:
+            listing(a.archive, a.json)
+        if a.command in ("c", "identify", "l", "plan"):
+            finish(0)
+    except SystemExit:
+        raise
+    except Error as x:
+        fail(f"error: {show(str(x))}", code=x.code)
+    except lzma.LZMAError as x:                     # the manifest is checked first, so this is damaged data
+        fail(f"error: damaged data ({show(str(x))})", code=4)
+    except (tarfile.TarError, EOFError) as x:
+        fail(f"error: {show(str(x))}", code=3)
+    except FileNotFoundError as x:
+        fail(f"error: {show(str(x))}", code=3 if a.command in ("a", "x", "t", "l") and x.filename in (a.archive, os.path.abspath(a.archive)) else 1)
+    except (OSError, KeyError, ValueError, TypeError) as x:
+        fail(f"error: {show(str(x))}")
+    except KeyboardInterrupt as x:
+        fail("interrupted" + (f" by {x}" if str(x) else ""), code=7)
+    except Exception:
+        text = traceback.format_exc()
+        fail(text.rstrip(), "unexpected error:\n" + text)
+    finally:
+        if report:
+            report.close()
+
+
+if __name__ == "__main__":
+    main()

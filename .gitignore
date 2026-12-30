@@ -1,0 +1,16 @@
+# compiled output: rebuild with ./compile.sh
+build/
+
+# results of the full test run (about 100 GB of archive)
+fulltest*/
+
+# archives and leftovers from packing and testing
+*.smpk
+*.tpak
+*.partial
+*.smpk.log
+.smpk-*
+tensorpack-test-*/
+
+# Python bytecode
+__pycache__/

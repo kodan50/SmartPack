@@ -1,0 +1,438 @@
+#!/usr/bin/env python3
+"""smartpack-gui [ARCHIVE.smpk]: browse, extract, test and create .smpk archives.
+
+The window only shows and asks; all archive work is done by smpk.py, next to this file.
+"""
+import os, sys
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, HERE)
+
+
+def find_pyside():
+    """Use this Python if it has PySide6, else the private environment compile.sh made."""
+    try:
+        import PySide6.QtWidgets  # noqa: F401
+        return
+    except ImportError as x:
+        data = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
+        python = os.path.join(data, "smartpack", "venv", "bin", "python")
+        if os.name != "nt" and os.path.exists(python) and not os.environ.get("SMARTPACK_GUI_VENV"):
+            os.environ["SMARTPACK_GUI_VENV"] = "1"          # so this cannot loop
+            os.execv(python, [python, os.path.realpath(__file__), *sys.argv[1:]])
+        script = "compile.cmd" if os.name == "nt" else "./compile.sh"
+        message = f"The window needs PySide6, which was not found ({x}).\nRun {script} again to install it."
+        if os.name == "nt" and sys.stderr is None:          # started without a console
+            import ctypes
+            ctypes.windll.user32.MessageBoxW(None, message, "SmartPack", 0x10)
+        sys.exit(message)
+
+
+find_pyside()
+
+import threading, time, traceback
+
+from PySide6.QtCore import QDateTime, QLocale, Qt, QThread, Signal
+from PySide6.QtGui import QAction, QKeySequence
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout,
+                               QHeaderView, QLabel, QLineEdit, QListWidget, QMainWindow, QMessageBox, QProgressBar,
+                               QPushButton, QStyle, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
+
+import smpk
+
+
+def size_text(n):
+    return QLocale().formattedDataSize(n, 1, QLocale.DataSizeTraditionalFormat)
+
+
+# ------------------------------------------------------------------ doing the work
+class Task(QThread):
+    """Runs work(progress) off the window's thread."""
+    progress = Signal(object, object, str)      # object: byte counts do not fit in 32 bits
+
+    def __init__(self, work, log=None):
+        super().__init__()
+        self.work, self.cancel = work, threading.Event()
+        self.log, self.reporter = log, None
+        self.result, self.error, self.cancelled = None, None, False
+        self.last = (0.0, None)
+
+    def report(self, done, total, what, current=None):
+        if self.cancel.is_set():
+            raise smpk.Cancelled
+        if self.reporter:
+            self.reporter(done, total, what, current)
+        now = time.monotonic()
+        if what != self.last[1] or now - self.last[0] > 0.1:        # do not flood the window
+            self.last = (now, what)
+            self.progress.emit(done, total, what + ("\n" + smpk.file_text(current, 50) if current else ""))
+
+    def run(self):
+        if self.log:
+            self.reporter = smpk.Reporter(self.log)
+            self.reporter.note("---- smartpack window")
+        try:
+            self.result = self.work(self.report)
+        except smpk.Cancelled:
+            self.cancelled = True
+            if self.reporter:
+                self.reporter.failed("cancelled")
+        except Exception as x:                  # anything else must reach the person, not vanish with the thread
+            self.error = smpk.show(str(x)) or type(x).__name__
+            if self.reporter:
+                self.reporter.failed("error: " + traceback.format_exc())
+                if self.reporter.path:
+                    self.error += f"\n\nlog: {smpk.show(self.reporter.path)}"
+        finally:
+            if self.reporter:
+                self.reporter.close()
+
+
+class ProgressDialog(QDialog):
+    def __init__(self, parent, title, task):
+        super().__init__(parent)
+        self.task = task
+        self.setWindowTitle(title)
+        self.setMinimumWidth(420)
+        self.label = QLabel("starting...")
+        self.label.setMinimumWidth(400)
+        self.bar = QProgressBar()
+        self.bar.setRange(0, 1000)
+        self.button = QPushButton("Cancel")
+        self.button.clicked.connect(self.reject)
+        row = QHBoxLayout()
+        row.addStretch()
+        row.addWidget(self.button)
+        layout = QVBoxLayout(self)
+        layout.addWidget(self.label)
+        layout.addWidget(self.bar)
+        layout.addLayout(row)
+        task.progress.connect(self.update_progress)
+        task.finished.connect(self.accept)
+
+    def update_progress(self, done, total, what):
+        if not self.task.cancel.is_set():
+            self.label.setText(what)
+        self.bar.setRange(0, 1000 if total else 0)          # nothing to measure against yet: a busy bar
+        if total:
+            self.bar.setValue(int(1000 * min(done, total) / total))
+
+    def reject(self):
+        """Cancel button, Esc or closing: ask the work to stop, and wait for it."""
+        self.task.cancel.set()
+        self.label.setText("cancelling...")
+        self.button.setEnabled(False)
+
+
+class NewArchiveDialog(QDialog):
+    """Choose what goes into a new archive."""
+    def __init__(self, parent, paths=()):
+        super().__init__(parent)
+        self.setWindowTitle("New archive")
+        self.resize(560, 360)
+        self.list = QListWidget()
+        self.list.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        row = QHBoxLayout()
+        for text, action in (("Add files...", self.add_files), ("Add folder...", self.add_folder), ("Remove", self.remove)):
+            button = QPushButton(text)
+            button.clicked.connect(action)
+            row.addWidget(button)
+        row.addStretch()
+        self.buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        self.buttons.button(QDialogButtonBox.Ok).setText("Create...")
+        self.buttons.accepted.connect(self.accept)
+        self.buttons.rejected.connect(self.reject)
+        layout = QVBoxLayout(self)
+        layout.addWidget(QLabel("Files and folders to compress (drop them here, or add them):"))
+        layout.addWidget(self.list)
+        layout.addLayout(row)
+        layout.addWidget(self.buttons)
+        self.setAcceptDrops(True)
+        self.add(paths)
+
+    def paths(self):
+        return [self.list.item(i).text() for i in range(self.list.count())]
+
+    def add(self, paths):
+        for p in paths:
+            p = os.path.abspath(p)
+            if p not in self.paths():
+                self.list.addItem(p)
+        self.buttons.button(QDialogButtonBox.Ok).setEnabled(self.list.count() > 0)
+
+    def add_files(self):
+        self.add(QFileDialog.getOpenFileNames(self, "Add files")[0])
+
+    def add_folder(self):
+        folder = QFileDialog.getExistingDirectory(self, "Add folder")
+        if folder:
+            self.add([folder])
+
+    def remove(self):
+        for item in self.list.selectedItems():
+            self.list.takeItem(self.list.row(item))
+        self.add([])
+
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+
+    def dropEvent(self, event):
+        self.add([u.toLocalFile() for u in event.mimeData().urls() if u.isLocalFile()])
+
+
+# ------------------------------------------------------------------ the browser
+class Row(QTreeWidgetItem):
+    """Sorts folders first, and sizes and dates by value rather than as text."""
+    def __lt__(self, other):
+        column = self.treeWidget().sortColumn()
+        mine, theirs = self.data(column, Qt.UserRole), other.data(column, Qt.UserRole)
+        if self.is_folder != other.is_folder:
+            ascending = self.treeWidget().header().sortIndicatorOrder() == Qt.AscendingOrder
+            return self.is_folder == ascending
+        return mine < theirs
+
+
+class Window(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.archive, self.entries, self.folder = None, [], ""
+        self.children, self.sizes = {}, {}
+        self.resize(860, 560)
+        self.setAcceptDrops(True)
+
+        bar = self.addToolBar("Main")
+        bar.setMovable(False)
+        bar.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+
+        def action(text, icon, slot, key=None):
+            a = QAction(self.style().standardIcon(icon), text, self)
+            a.triggered.connect(lambda checked=False: slot())
+            if key:
+                a.setShortcut(key)
+            bar.addAction(a)
+            return a
+
+        action("Open", QStyle.SP_DialogOpenButton, self.ask_open, QKeySequence.Open)
+        action("New archive", QStyle.SP_FileIcon, self.ask_new, QKeySequence.New)
+        bar.addSeparator()
+        self.extract_action = action("Extract", QStyle.SP_ArrowDown, self.ask_extract, "Ctrl+E")
+        self.test_action = action("Test", QStyle.SP_DialogApplyButton, self.ask_test, "Ctrl+T")
+        bar.addSeparator()
+        self.up_action = action("Up", QStyle.SP_ArrowUp, self.up, "Backspace")
+
+        self.location = QLineEdit()
+        self.location.setReadOnly(True)
+        self.tree = QTreeWidget()
+        self.tree.setHeaderLabels(["Name", "Size", "Modified", "Stored as"])
+        self.tree.setRootIsDecorated(False)
+        self.tree.setUniformRowHeights(True)
+        self.tree.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.tree.setSortingEnabled(True)
+        self.tree.sortByColumn(0, Qt.AscendingOrder)
+        self.tree.header().setSectionResizeMode(0, QHeaderView.Stretch)
+        self.tree.header().setStretchLastSection(False)
+        for column, width in ((1, 100), (2, 150), (3, 140)):
+            self.tree.setColumnWidth(column, width)
+        self.tree.itemActivated.connect(self.activate)
+        self.tree.itemSelectionChanged.connect(self.status)
+
+        body = QWidget()
+        layout = QVBoxLayout(body)
+        layout.setContentsMargins(4, 4, 4, 4)
+        layout.addWidget(self.location)
+        layout.addWidget(self.tree)
+        self.setCentralWidget(body)
+        self.show_folder("")
+
+    # -------------------------------------------------------------- reading and showing
+    def open_archive(self, path):
+        path = os.path.abspath(path)
+        try:
+            entries = smpk.entries(path)            # the manifest only: quick for any size
+        except Exception as x:
+            QMessageBox.critical(self, "Cannot open", f"{smpk.show(path)}\n\n{smpk.show(str(x))}")
+            return False
+        self.archive, self.entries = path, entries
+        self.children, self.sizes = {}, {}
+        by_name = {e["name"]: e for e in entries}
+        for e in entries:
+            self.children.setdefault(e["name"].rpartition("/")[0], []).append(e)
+            # a hard link's size is that of the file it names
+            size = by_name[e["target"]]["size"] if e["type"] == "hardlink" else e.get("size", 0)
+            e["shown_size"] = size
+            name = e["name"]
+            while name := name.rpartition("/")[0]:
+                self.sizes[name] = self.sizes.get(name, 0) + size
+        self.show_folder("")
+        return True
+
+    def show_folder(self, folder):
+        self.folder = folder
+        self.tree.setSortingEnabled(False)
+        self.tree.clear()
+        style = self.style()
+        for e in self.children.get(folder, []):
+            kind, name = e["type"], e["name"].rpartition("/")[2]
+            size = self.sizes.get(e["name"], 0) if kind == "dir" else e["shown_size"]
+            when = QDateTime.fromSecsSinceEpoch(max(0, e["mtime"] // 10**9))
+            if kind == "dir":
+                how = "folder"
+            elif kind == "symlink":
+                how = "link to " + smpk.show(e["target"])
+            elif kind == "hardlink":
+                how = "hard link"
+            else:
+                how = "duplicate" if "same_as" in e else smpk.show(e.get("group", ""))
+            item = Row([smpk.show(name), "" if kind == "symlink" else size_text(size),
+                        when.toString("yyyy-MM-dd  HH:mm"), how])
+            item.is_folder, item.name = kind == "dir", name
+            for column, value in enumerate((name.lower(), size, e["mtime"], how)):
+                item.setData(column, Qt.UserRole, value)
+            item.setIcon(0, style.standardIcon(QStyle.SP_DirIcon if kind == "dir" else
+                                               QStyle.SP_FileLinkIcon if kind == "symlink" else QStyle.SP_FileIcon))
+            item.setTextAlignment(1, Qt.AlignRight | Qt.AlignVCenter)
+            self.tree.addTopLevelItem(item)
+        self.tree.setSortingEnabled(True)
+        if self.archive:
+            self.setWindowTitle(f"{smpk.show(os.path.basename(self.archive))} - SmartPack")
+            self.location.setText(smpk.show(self.archive + ("/" + folder if folder else "")))
+        else:
+            self.setWindowTitle("SmartPack")
+            self.location.setPlaceholderText("Open an .smpk archive, or drop one here")
+        self.extract_action.setEnabled(bool(self.archive))
+        self.test_action.setEnabled(bool(self.archive))
+        self.up_action.setEnabled(bool(folder))
+        self.status()
+
+    def selected(self):
+        return [item.name for item in self.tree.selectedItems()]
+
+    def status(self):
+        if not self.archive:
+            self.statusBar().clearMessage()
+            return
+        picked = self.tree.selectedItems()
+        if picked:
+            text = f"{len(picked)} selected, {size_text(sum(i.data(1, Qt.UserRole) for i in picked))}"
+        else:
+            total = sum(e["shown_size"] for e in self.entries if e["type"] == "file")
+            text = f"{self.tree.topLevelItemCount()} item(s) here. Whole archive: {size_text(total)}, " \
+                   f"stored in {size_text(os.path.getsize(self.archive))}"
+        self.statusBar().showMessage(text)
+
+    def activate(self, item, column=0):
+        if item.is_folder:
+            self.show_folder(f"{self.folder}/{item.name}" if self.folder else item.name)
+
+    def up(self):
+        if self.folder:
+            parent, _, child = self.folder.rpartition("/")
+            self.show_folder(parent)
+            for i in range(self.tree.topLevelItemCount()):
+                if self.tree.topLevelItem(i).name == child:
+                    self.tree.setCurrentItem(self.tree.topLevelItem(i))
+
+    # -------------------------------------------------------------- actions
+    def run_task(self, title, work, archive):
+        """Run work(progress) with a progress window. Returns (finished, result)."""
+        task = Task(work, archive + ".log")
+        dialog = ProgressDialog(self, title, task)
+        task.start()
+        dialog.exec()
+        task.wait()
+        if task.error:
+            QMessageBox.critical(self, title + " failed", task.error)
+        elif task.cancelled:
+            self.statusBar().showMessage(f"{title}: cancelled; nothing was written")
+        return not task.error and not task.cancelled, task.result
+
+    def ask_open(self):
+        path = QFileDialog.getOpenFileName(self, "Open archive", "", "SmartPack archives (*.smpk);;All files (*)")[0]
+        if path:
+            self.open_archive(path)
+
+    def ask_extract(self):
+        if not self.archive:
+            return
+        names = self.selected()
+        what = f"{len(names)} selected item(s)" if names else "everything"
+        dest = QFileDialog.getExistingDirectory(self, f"Extract {what} to", os.path.dirname(self.archive))
+        if dest:
+            self.extract_to(dest, names or None)
+
+    def extract_to(self, dest, names=None):
+        archive, base = self.archive, self.folder if names else ""
+        ok, warnings = self.run_task("Extract", lambda progress: smpk.extract(archive, dest, select=names, base=base, progress=progress), archive)
+        if ok:
+            note = f"\n\n{warnings} symbolic link(s) were left out: Windows only allows them with Administrator rights or Developer Mode. They are not replaced by copies, because a copy would no longer follow the file it pointed at." if warnings else ""
+            QMessageBox.information(self, "Extract", f"Extracted and verified into\n{smpk.show(dest)}{note}")
+        return ok
+
+    def ask_test(self):
+        if not self.archive:
+            return
+        need = sum(e["shown_size"] for e in self.entries if e["type"] == "file")
+        if QMessageBox.question(self, "Test archive", "Testing unpacks the whole archive into a temporary folder beside it, "
+                                f"checks every file, and deletes it.\n\nThat needs {size_text(need)} of free space. Continue?"
+                                ) == QMessageBox.Yes:
+            self.test_archive()
+
+    def test_archive(self):
+        archive = self.archive
+        ok, warnings = self.run_task("Test", lambda progress: smpk.extract(archive, os.path.dirname(archive), test=True, progress=progress), archive)
+        if ok:
+            QMessageBox.information(self, "Test", "The archive is good: every file matches its checksum.")
+        return ok
+
+    def ask_new(self, paths=()):
+        dialog = NewArchiveDialog(self, paths)
+        if dialog.exec() != QDialog.Accepted:
+            return
+        inputs = dialog.paths()
+        first = inputs[0].rstrip("/\\")
+        suggestion = os.path.join(os.path.dirname(first), os.path.basename(first) + ".smpk")
+        # SmartPack never overwrites, so the dialog must not offer to
+        archive = QFileDialog.getSaveFileName(self, "Save archive as", suggestion, "SmartPack archives (*.smpk)",
+                                              options=QFileDialog.DontConfirmOverwrite)[0]
+        if archive:
+            if not archive.lower().endswith(".smpk"):
+                archive += ".smpk"
+            self.create_archive(archive, inputs)
+
+    def create_archive(self, archive, inputs):
+        ok, _ = self.run_task("New archive", lambda progress: smpk.compress(archive, inputs, progress=progress), archive)
+        if ok:
+            self.open_archive(archive)
+        return ok
+
+    # -------------------------------------------------------------- drag and drop
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+
+    def dropEvent(self, event):
+        paths = [u.toLocalFile() for u in event.mimeData().urls() if u.isLocalFile()]
+        event.acceptProposedAction()
+        if len(paths) == 1 and paths[0].lower().endswith(".smpk"):
+            self.open_archive(paths[0])
+        elif paths:
+            self.ask_new(paths)
+
+
+def main():
+    for stream in (sys.stdout, sys.stderr):
+        if stream:                                  # none when started without a console
+            stream.reconfigure(errors="replace")
+    app = QApplication(sys.argv)
+    app.setApplicationName("SmartPack")
+    window = Window()
+    window.show()
+    arguments = app.arguments()[1:]
+    if arguments:
+        window.open_archive(arguments[0])
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()
